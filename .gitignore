@@ -1,0 +1,13 @@
+bin/
+obj/
+.vs/
+.idea/
+__pycache__/
+*.user
+*.pdb
+*.zip
+*.log
+*.dpapi
+.env
+.env.*
+releases/

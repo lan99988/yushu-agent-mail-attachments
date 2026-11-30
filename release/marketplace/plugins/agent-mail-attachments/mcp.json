@@ -1,0 +1,10 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "agent-mail-attachments": {
+      "type": "stdio",
+      "command": "${PLUGIN_ROOT}/server/agent-mail-attachments",
+      "args": ["serve"]
+    }
+  }
+}

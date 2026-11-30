@@ -1,0 +1,20 @@
+{
+  "name": "agent-mail-local",
+  "interface": {
+    "displayName": "Agent Mail 本地工具"
+  },
+  "plugins": [
+    {
+      "name": "agent-mail-attachments",
+      "source": {
+        "source": "local",
+        "path": "./plugins/agent-mail-attachments"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_USE"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

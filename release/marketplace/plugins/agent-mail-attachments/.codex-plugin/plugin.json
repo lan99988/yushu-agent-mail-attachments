@@ -1,0 +1,12 @@
+{
+  "name": "agent-mail-attachments",
+  "version": "0.1.0",
+  "description": "通过本机 Agent Mail 搜索邮件、检查附件并读取提取结果。",
+  "skills": "./skills",
+  "mcpServers": "./mcp.json",
+  "interface": {
+    "displayName": "Agent Mail 附件助手",
+    "shortDescription": "查找 Agent Mail 邮件并读取附件",
+    "category": "Productivity"
+  }
+}
