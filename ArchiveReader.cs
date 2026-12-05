@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
@@ -8,8 +9,12 @@ using SharpCompress.Archives.SevenZip;
 using SharpCompress.Archives.Zip;
 using SharpCompress.Common;
 using SharpCompress.Common.Rar;
+using SharpCompress.Common.Rar.Headers;
 using SharpCompress.Common.SevenZip;
 using SharpCompress.Compressors.Deflate;
+using SharpCompress.IO;
+using SharpCompress.Providers;
+using SharpCompress.Providers.System;
 using SharpCompress.Readers;
 using SharpCompress.Readers.Rar;
 using ArchiveCryptoException = SharpCompress.Common.CryptographicException;
@@ -27,41 +32,43 @@ internal sealed class ArchiveBudget
 {
     public const int MaxDepth = 3;
     public const int MaxFiles = 200;
+    public const int MaxPaths = 4096;
     public const long MaxBytes = 200L * 1024 * 1024;
 
     private readonly object gate = new();
     private int files;
-    private long bytes;
+    private int paths;
+    private long remainingBytes = MaxBytes;
 
-    internal void ChargeFile()
+    internal void ChargeFile() => Charge(ref files, MaxFiles);
+    internal void ChargePath() => Charge(ref paths, MaxPaths);
+
+    private void Charge(ref int count, int limit)
     {
         lock (gate)
         {
-            if (files == MaxFiles)
+            if (count == limit)
                 throw new ArchiveProblem("limit");
-            files++;
+            count++;
         }
     }
 
     internal int ReadSize(int bufferSize)
     {
+        // One extra byte distinguishes EOF from overflow at the exact boundary.
         lock (gate)
-        {
-            // One extra byte distinguishes EOF from overflow at the exact boundary.
-            return (int)Math.Min(bufferSize, MaxBytes - bytes + 1);
-        }
+            return (int)Math.Min(bufferSize, remainingBytes + 1);
     }
 
     internal void ChargeBytes(int count)
     {
         lock (gate)
         {
-            if (count > MaxBytes - bytes)
-            {
-                bytes = MaxBytes;
-                throw new ArchiveProblem("limit");
-            }
-            bytes += count;
+            remainingBytes -= count;
+            if (remainingBytes >= 0)
+                return;
+            remainingBytes = 0;
+            throw new ArchiveProblem("limit");
         }
     }
 }
@@ -69,6 +76,13 @@ internal sealed class ArchiveBudget
 internal static class ArchiveReader
 {
     private enum Format { Zip, Rar4, Rar5, SevenZip }
+
+    private static readonly ReaderOptions ZipOptions = new()
+    {
+        LeaveStreamOpen = true,
+        ArchiveEncoding = new ArchiveEncoding { Default = CodePagesEncodingProvider.Instance.GetEncoding(437)! },
+        Providers = CompressionProviderRegistry.Default.With(new SystemDeflateCompressionProvider()),
+    };
 
     // The caller supplies a private output directory and removes it after any failure.
     // Keep this method synchronous so the caller can enforce a hard deadline at the worker boundary.
@@ -85,46 +99,39 @@ internal static class ArchiveReader
 
         using var input = File.OpenRead(inputPath);
         var format = DetectFormat(input);
-        var output = new OutputPaths(outputDirectory);
-        var options = new ReaderOptions { Password = password, LeaveStreamOpen = true };
-        if (format == Format.Zip)
-        {
-            // ZIP names without a UTF-8 flag or Unicode extra field default to IBM code page 437.
-            options.ArchiveEncoding = new ArchiveEncoding
-            {
-                Default = CodePagesEncodingProvider.Instance.GetEncoding(437)!,
-            };
-        }
+        var output = new OutputPaths(outputDirectory, budget);
         var buffer = new byte[64 * 1024];
-
+        var readEntry = false;
         try
         {
             if (format == Format.Zip)
             {
-                ExtractZip(input, options, output, budget, buffer, cancellationToken);
+                ExtractZip(input, ZipOptions with { Password = password }, output, budget, buffer, cancellationToken);
+                return;
             }
-            else if (format == Format.SevenZip)
+
+            var options = new ReaderOptions { Password = password, LeaveStreamOpen = true };
+            using var archive = format == Format.SevenZip ? SevenZipArchive.OpenArchive(input, options) : null;
+            // 0.50.12 shares the decoder between entries in a solid 7z block.
+            using var reader = archive?.ExtractAllEntries() ?? RarReader.OpenReader(input, options);
+            ExtractSequential(reader, format, options.Password, output, budget, buffer, cancellationToken, ref readEntry);
+
+            if (!readEntry && archive is null)
             {
-                using var archive = SevenZipArchive.OpenArchive(input, options);
-                // 0.50.12 shares the decoder between entries in a solid 7z block.
-                using var reader = archive.ExtractAllEntries();
-                ExtractSequential(reader, format, options, output, budget, buffer, cancellationToken);
-            }
-            else
-            {
-                using var reader = RarReader.OpenReader(input, options);
-                ExtractSequential(reader, format, options, output, budget, buffer, cancellationToken);
+                // The RAR reader treats EOF during header discovery as an empty archive.
+                input.Position = 0;
+                var headers = new RarHeaderFactory(StreamingMode.Seekable, options).ReadHeaders(input);
+                if (!headers.Any(header => header.HeaderType == HeaderType.Archive))
+                    throw new ArchiveProblem("corrupt");
             }
         }
         catch (Exception error) when (IsArchiveError(error))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var problem = DecodeProblem(error, password);
-            if (problem.Code == "corrupt" && password is not null && format != Format.Zip
+            if (!readEntry && format != Format.Zip && password is not null && problem.Code == "corrupt"
                 && RequiresHeaderPassword(input, format, cancellationToken))
-            {
-                problem = new ArchiveProblem("password_invalid");
-            }
+                throw new ArchiveProblem("password_invalid");
             throw problem;
         }
     }
@@ -135,7 +142,7 @@ internal static class ArchiveReader
         var length = input.ReadAtLeast(signature, signature.Length, false);
         input.Position = 0;
         var header = signature[..length];
-        if (header.StartsWith(new byte[] { 0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c }))
+        if (header.StartsWith((ReadOnlySpan<byte>)[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]))
             return Format.SevenZip;
         if (header.StartsWith("Rar!\u001a\u0007\u0001\0"u8))
             return Format.Rar5;
@@ -150,13 +157,12 @@ internal static class ArchiveReader
     private static void ExtractZip(Stream input, ReaderOptions options, OutputPaths output,
         ArchiveBudget budget, byte[] buffer, CancellationToken cancellationToken)
     {
-        var expectedEntries = ReadZipEntryCount(input);
+        var remainingEntries = ReadZipEntryCount(input);
         using var archive = ZipArchive.OpenArchive(input, options);
-        long entryCount = 0;
         foreach (var entry in archive.Entries)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (++entryCount > expectedEntries)
+            if (--remainingEntries < 0)
                 throw new ArchiveProblem("corrupt");
 
             var path = output.Register(entry, Format.Zip);
@@ -165,31 +171,30 @@ internal static class ArchiveReader
                 continue;
 
             // Opening the stream replaces the central-directory metadata with the local header.
-            var centralName = entry.Key;
-            var length = entry.Size;
-            var crc = entry.Crc;
-            var encrypted = entry.IsEncrypted;
+            var central = (entry.Key, entry.Size, entry.Crc, entry.IsEncrypted);
             using var source = entry.OpenEntryStream();
-            if (entry.Key != centralName || entry.IsDirectory || entry.IsEncrypted != encrypted
-                || entry.Size != length || entry.Crc != crc)
-            {
+            // Seekable ZIP uses a non-disposing wrapper for descriptor entries. Release the
+            // decoder too, so it can finalize authentication and free its buffers.
+            using var decoder = source is SharpCompressStream { LeaveStreamOpen: true } wrapper
+                ? wrapper.BaseStream() : null;
+            if (entry.IsDirectory || central != (entry.Key, entry.Size, entry.Crc, entry.IsEncrypted))
                 throw new ArchiveProblem("corrupt");
-            }
 
             // AES AE-2 uses a zero CRC and is authenticated by the entry stream.
-            CopyFile(source, path, length, encrypted && crc == 0 ? null : crc, budget, buffer,
-                cancellationToken, ambiguousPassword: false);
+            var crc = central.IsEncrypted && central.Crc == 0 ? (long?)null : central.Crc;
+            CopyFile(source, path, central.Size, crc, budget, buffer, cancellationToken);
         }
-        if (entryCount != expectedEntries)
+        if (remainingEntries != 0)
             throw new ArchiveProblem("corrupt");
     }
 
     private static long ReadZipEntryCount(Stream input)
     {
         const int footerLength = 22;
-        Span<byte> localPrefix = stackalloc byte[8];
+        const int entryHeaderLength = 46;
+        Span<byte> prefix = stackalloc byte[8];
         var tail = new byte[(int)Math.Min(input.Length, footerLength + ushort.MaxValue)];
-        input.Position = input.Length - tail.Length;
+        var tailStart = input.Seek(-tail.Length, SeekOrigin.End);
         input.ReadExactly(tail);
         for (var offset = tail.Length - footerLength; offset >= 0; offset--)
         {
@@ -204,31 +209,32 @@ internal static class ArchiveReader
             var count = BinaryPrimitives.ReadUInt16LittleEndian(footer[10..]);
             var centralSize = BinaryPrimitives.ReadUInt32LittleEndian(footer[12..]);
             var centralOffset = BinaryPrimitives.ReadUInt32LittleEndian(footer[16..]);
-            var footerOffset = input.Length - tail.Length + offset;
             if (disk is not (0 or ushort.MaxValue) || centralDisk is not (0 or ushort.MaxValue)
                 || (countOnDisk != count && countOnDisk != ushort.MaxValue && count != ushort.MaxValue))
                 throw new ArchiveProblem("unsupported");
 
-            long total = count;
-            long start = centralOffset;
+            var end = tailStart + offset;
+            (long total, long start, long size) = (count, centralOffset, centralSize);
             if (disk == ushort.MaxValue || centralDisk == ushort.MaxValue || countOnDisk == ushort.MaxValue
                 || count == ushort.MaxValue || centralSize == uint.MaxValue || centralOffset == uint.MaxValue)
-                (total, start) = ReadZip64Directory(input, footerOffset);
+                (total, start, size, end) = ReadZip64Directory(input, end);
 
-            if (start < 0 || start > footerOffset || total < 0)
+            if (start < 0 || start > end || size < 0 || size > end - start || total < 0
+                || total > size / entryHeaderLength)
                 throw new ArchiveProblem("corrupt");
+
             input.Position = 0;
-            input.ReadExactly(localPrefix);
-            var startsWithFile = BinaryPrimitives.ReadUInt32LittleEndian(localPrefix) == 0x04034b50;
-            if (startsWithFile && (BinaryPrimitives.ReadUInt16LittleEndian(localPrefix[6..]) & 0x2040) != 0)
+            input.ReadExactly(prefix);
+            var startsWithFile = prefix.StartsWith("PK\u0003\u0004"u8);
+            if (startsWithFile && (BinaryPrimitives.ReadUInt16LittleEndian(prefix[6..]) & 0x2040) != 0)
                 throw new ArchiveProblem("unsupported");
-            if ((total == 0) == startsWithFile)
+            if (startsWithFile != (total != 0))
                 throw new ArchiveProblem("corrupt");
-            if (total != 0)
+            if (startsWithFile)
             {
                 input.Position = start;
-                input.ReadExactly(localPrefix[..4]);
-                if (BinaryPrimitives.ReadUInt32LittleEndian(localPrefix) != 0x02014b50)
+                input.ReadExactly(prefix[..4]);
+                if (!prefix.StartsWith("PK\u0001\u0002"u8))
                     throw new ArchiveProblem("corrupt");
             }
             input.Position = 0;
@@ -237,7 +243,7 @@ internal static class ArchiveReader
         throw new ArchiveProblem("corrupt");
     }
 
-    private static (long Count, long Start) ReadZip64Directory(Stream input, long footerOffset)
+    private static (long Count, long Start, long Size, long End) ReadZip64Directory(Stream input, long footerOffset)
     {
         Span<byte> locator = stackalloc byte[20];
         Span<byte> directory = stackalloc byte[56];
@@ -256,18 +262,20 @@ internal static class ArchiveReader
             throw new ArchiveProblem("corrupt");
         input.Position = directoryOffset;
         input.ReadExactly(directory);
+        var recordSize = BinaryPrimitives.ReadInt64LittleEndian(directory[4..]);
         if (BinaryPrimitives.ReadUInt32LittleEndian(directory) != 0x06064b50
-            || BinaryPrimitives.ReadInt64LittleEndian(directory[4..]) < 44)
+            || recordSize < 44 || recordSize > footerOffset - locator.Length - directoryOffset - 12)
             throw new ArchiveProblem("corrupt");
         if (BinaryPrimitives.ReadUInt64LittleEndian(directory[16..]) != 0
             || BinaryPrimitives.ReadInt64LittleEndian(directory[24..]) != BinaryPrimitives.ReadInt64LittleEndian(directory[32..]))
             throw new ArchiveProblem("unsupported");
         return (BinaryPrimitives.ReadInt64LittleEndian(directory[32..]),
-            BinaryPrimitives.ReadInt64LittleEndian(directory[48..]));
+            BinaryPrimitives.ReadInt64LittleEndian(directory[48..]),
+            BinaryPrimitives.ReadInt64LittleEndian(directory[40..]), directoryOffset);
     }
 
-    private static void ExtractSequential(IReader reader, Format format, ReaderOptions options,
-        OutputPaths output, ArchiveBudget budget, byte[] buffer, CancellationToken cancellationToken)
+    private static void ExtractSequential(IReader reader, Format format, string? password,
+        OutputPaths output, ArchiveBudget budget, byte[] buffer, CancellationToken cancellationToken, ref bool readEntry)
     {
         while (true)
         {
@@ -275,9 +283,10 @@ internal static class ArchiveReader
             if (!reader.MoveToNextEntry())
                 return;
 
+            readEntry = true;
             var entry = reader.Entry;
             var path = output.Register(entry, format);
-            RequireEntryPassword(entry, options.Password);
+            RequireEntryPassword(entry, password);
             if (entry.IsDirectory)
                 continue;
 
@@ -305,7 +314,7 @@ internal static class ArchiveReader
             catch (Exception error) when (IsArchiveError(error))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                throw DecodeProblem(error, options.Password, ambiguousPassword);
+                throw DecodeProblem(error, password, ambiguousPassword);
             }
         }
     }
@@ -317,18 +326,16 @@ internal static class ArchiveReader
     }
 
     private static void CopyFile(Stream source, string path, long expectedSize, long? expectedCrc,
-        ArchiveBudget budget, byte[] buffer, CancellationToken cancellationToken, bool ambiguousPassword)
+        ArchiveBudget budget, byte[] buffer, CancellationToken cancellationToken, bool ambiguousPassword = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (expectedSize < 0)
             throw new ArchiveProblem("corrupt");
-        if (GetAttributesIfPresent(path) is not null)
-            throw new ArchiveProblem("unsafe_archive");
 
         budget.ChargeFile();
+        // Register checks for aliases. CreateNew also refuses an existing leaf atomically.
         using var destination = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         var crc = expectedCrc.HasValue ? new CRC32() : null;
-        long actualSize = 0;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -338,14 +345,14 @@ internal static class ArchiveReader
 
             budget.ChargeBytes(count);
             cancellationToken.ThrowIfCancellationRequested();
-            actualSize += count;
-            if (actualSize > expectedSize)
+            expectedSize -= count;
+            if (expectedSize < 0)
                 throw new ArchiveProblem("corrupt");
             crc?.SlurpBlock(buffer, 0, count);
             destination.Write(buffer, 0, count);
         }
         cancellationToken.ThrowIfCancellationRequested();
-        if (actualSize != expectedSize || (crc is not null && (uint)crc.Crc32Result != expectedCrc))
+        if (expectedSize != 0 || (crc is not null && (uint)crc.Crc32Result != expectedCrc))
             throw new ArchiveProblem(ambiguousPassword ? "password_invalid" : "corrupt");
     }
 
@@ -354,19 +361,17 @@ internal static class ArchiveReader
         or System.Security.Cryptography.CryptographicException or ArgumentException or OverflowException
         or IndexOutOfRangeException or InvalidOperationException;
 
-    private static ArchiveProblem DecodeProblem(Exception error, string? password, bool ambiguousPassword = false)
-    {
-        // Never retain library exception messages or inner exceptions in the worker result.
-        if (error is NotSupportedException or MultipartStreamRequiredException or MultiVolumeExtractionException)
-            return new ArchiveProblem("unsupported");
-        if (IsMissingPassword(error))
-            return new ArchiveProblem("password_required");
-        if (error is ArchiveCryptoException || error is InvalidFormatException { Message: "bad password" })
-            return new ArchiveProblem(password is null ? "password_required" : "password_invalid");
-        if (ambiguousPassword && error is not EndOfStreamException and not IncompleteArchiveException)
-            return new ArchiveProblem("password_invalid");
-        return new ArchiveProblem("corrupt");
-    }
+    // Never retain library exception messages or inner exceptions in the worker result.
+    private static ArchiveProblem DecodeProblem(Exception error, string? password, bool ambiguousPassword = false) =>
+        new(error switch
+        {
+            NotSupportedException or MultipartStreamRequiredException or MultiVolumeExtractionException => "unsupported",
+            _ when IsMissingPassword(error) => "password_required",
+            ArchiveCryptoException or InvalidFormatException { Message: "bad password" }
+                => password is null ? "password_required" : "password_invalid",
+            not (EndOfStreamException or IncompleteArchiveException) when ambiguousPassword => "password_invalid",
+            _ => "corrupt",
+        });
 
     private static bool IsMissingPassword(Exception error) => error is ArchiveCryptoException
     {
@@ -381,14 +386,13 @@ internal static class ArchiveReader
     {
         cancellationToken.ThrowIfCancellationRequested();
         input.Position = 0;
-        var options = new ReaderOptions { LeaveStreamOpen = true };
+        var options = ReaderOptions.ForExternalStream;
         try
         {
             if (format == Format.SevenZip)
             {
                 using var archive = SevenZipArchive.OpenArchive(input, options);
-                using var entries = archive.Entries.GetEnumerator();
-                entries.MoveNext();
+                _ = archive.Entries.FirstOrDefault();
             }
             else
             {
@@ -405,9 +409,9 @@ internal static class ArchiveReader
 
     private static FileAttributes? GetAttributesIfPresent(string path)
     {
-        try { return File.GetAttributes(path); }
-        catch (FileNotFoundException) { return null; }
-        catch (DirectoryNotFoundException) { return null; }
+        // FileSystemInfo returns -1 for a missing path without throwing on the hot path.
+        var attributes = new FileInfo(path).Attributes;
+        return attributes == (FileAttributes)(-1) ? null : attributes;
     }
 
     private sealed class OutputPaths
@@ -416,14 +420,18 @@ internal static class ArchiveReader
         private const int UnixRegular = 0x8000;
         private const int UnixDirectory = 0x4000;
         private const FileAttributes NonRegularWindows = FileAttributes.ReparsePoint | FileAttributes.Device;
-        private static readonly char[] ForbiddenCharacters = ['<', '>', ':', '"', '|', '?', '*', '\ufffd'];
+        private static readonly SearchValues<char> ForbiddenCharacters = SearchValues.Create(
+            new string(Enumerable.Range(0, 0xa0).Select(value => (char)value).Where(char.IsControl).ToArray())
+            + "<>:\"|?*\ufffd");
 
         private readonly string root;
+        private readonly ArchiveBudget budget;
         private readonly Dictionary<string, (string Spelling, bool Directory, bool Explicit)> knownPaths =
             new(StringComparer.OrdinalIgnoreCase);
 
-        internal OutputPaths(string directory)
+        internal OutputPaths(string directory, ArchiveBudget budget)
         {
+            this.budget = budget;
             root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
             var ancestors = new Stack<string>();
             for (DirectoryInfo? ancestor = new(root); ancestor is not null; ancestor = ancestor.Parent)
@@ -434,8 +442,7 @@ internal static class ArchiveReader
                     RequireDirectory(attributes);
             }
             Directory.CreateDirectory(root);
-            using var existing = Directory.EnumerateFileSystemEntries(root).GetEnumerator();
-            if (existing.MoveNext())
+            if (Directory.EnumerateFileSystemEntries(root).Any())
                 throw new ArchiveProblem("unsafe_archive");
         }
 
@@ -457,16 +464,16 @@ internal static class ArchiveReader
                     if (isExplicit)
                         knownPaths[path] = (path, isDirectory, true);
                     RequireDirectory(File.GetAttributes(path));
+                    continue;
                 }
-                else
-                {
-                    // Also catches names the filesystem aliases, such as an NTFS short name.
-                    if (GetAttributesIfPresent(path) is not null)
-                        throw new ArchiveProblem("unsafe_archive");
-                    if (isDirectory)
-                        Directory.CreateDirectory(path);
-                    knownPaths.Add(path, (path, isDirectory, isExplicit));
-                }
+
+                // Also catches names the filesystem aliases, such as an NTFS short name.
+                if (GetAttributesIfPresent(path) is not null)
+                    throw new ArchiveProblem("unsafe_archive");
+                budget.ChargePath();
+                if (isDirectory)
+                    Directory.CreateDirectory(path);
+                knownPaths.Add(path, (path, isDirectory, isExplicit));
             }
             return path;
         }
@@ -499,7 +506,6 @@ internal static class ArchiveReader
         {
             if (string.IsNullOrEmpty(key))
                 throw new ArchiveProblem("unsafe_archive");
-
             string relative;
             try { relative = key.Replace('\\', '/').Normalize(NormalizationForm.FormC); }
             catch (ArgumentException) { throw new ArchiveProblem("unsafe_archive"); }
@@ -509,18 +515,9 @@ internal static class ArchiveReader
                 throw new ArchiveProblem("unsafe_archive");
 
             var parts = relative.Split('/');
-            foreach (var part in parts)
-            {
-                if (part.Length == 0 || part is "." or ".." || part.EndsWith('.') || part.EndsWith(' ')
-                    || part.IndexOfAny(ForbiddenCharacters) >= 0 || Encoding.UTF8.GetByteCount(part) > 255
-                    || IsDeviceName(part))
-                    throw new ArchiveProblem("unsafe_archive");
-                foreach (var character in part)
-                {
-                    if (char.IsControl(character))
-                        throw new ArchiveProblem("unsafe_archive");
-                }
-            }
+            if (parts.Any(part => part.Length == 0 || part is "." or ".." || part.EndsWith('.') || part.EndsWith(' ')
+                || part.IndexOfAny(ForbiddenCharacters) >= 0 || Encoding.UTF8.GetByteCount(part) > 255 || IsDeviceName(part)))
+                throw new ArchiveProblem("unsafe_archive");
             return parts;
         }
 

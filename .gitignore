@@ -6,6 +6,7 @@ __pycache__/
 *.user
 *.pdb
 *.zip
+!tests/fixtures/nested-passwords.zip
 *.log
 *.dpapi
 .env

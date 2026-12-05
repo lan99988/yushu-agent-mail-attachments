@@ -1,20 +1,17 @@
 #nullable enable
 
-using System;
-using System.Collections.Generic;
 using System.Globalization;
-using System.IO;
 using System.IO.Compression;
 using System.Text;
-using System.Threading;
 using System.Xml;
 using DocumentFormat.OpenXml.Packaging;
+using SharpCompress.Compressors.Deflate;
 using UglyToad.PdfPig;
 using UglyToad.PdfPig.DocumentLayoutAnalysis.TextExtractor;
 
 namespace AgentMailAttachments;
 
-internal sealed record TextPart(string Location, string Text);
+internal sealed record TextPart(string Location, string Text, bool Truncated = false);
 
 internal sealed class DocumentProblem(string code, Exception? innerException = null)
     : Exception(code, innerException)
@@ -46,68 +43,61 @@ internal static class DocumentReader
     private static readonly Encoding Utf16Be = new UnicodeEncoding(true, false, true);
     private static readonly Encoding Utf32Le = new UTF32Encoding(false, false, true);
     private static readonly Encoding Utf32Be = new UTF32Encoding(true, false, true);
-    private static readonly uint[] ZipCrcTable = BuildZipCrcTable();
+    private static readonly XmlReaderSettings OfficeXml = new()
+    {
+        CloseInput = true,
+        DtdProcessing = DtdProcessing.Prohibit,
+        XmlResolver = null,
+        MaxCharactersInDocument = MaxOfficeEntryBytes,
+        IgnoreComments = true,
+        IgnoreProcessingInstructions = true
+    };
 
-    public static bool Supports(string path) =>
-        Path.GetExtension(path).ToLowerInvariant() is ".pdf" or ".docx" or ".xlsx" or ".csv" or ".txt" or ".md";
+    public static bool Supports(string path) => IsSupported(Path.GetExtension(path).ToLowerInvariant());
+
+    private static bool IsSupported(string extension) =>
+        extension is ".pdf" or ".docx" or ".xlsx" or ".csv" or ".txt" or ".md";
 
     public static IEnumerable<TextPart> Read(string path, CancellationToken cancelled)
     {
         cancelled.ThrowIfCancellationRequested();
-        if (!Supports(path))
+        string extension = Path.GetExtension(path).ToLowerInvariant();
+        if (!IsSupported(extension))
             throw new DocumentProblem("unsupported_format");
 
         using var source = File.OpenRead(path);
-        foreach (TextPart part in Read(source, Path.GetExtension(path).ToLowerInvariant(), cancelled))
-            yield return part;
-    }
+        bool office = extension is ".docx" or ".xlsx";
+        long size = source.Length;
+        if (size > (office || extension == ".pdf" ? MaxBinaryBytes : MaxTextBytes))
+            throw new DocumentProblem("input_too_large");
 
-    private static IEnumerable<TextPart> Read(Stream source, string extension, CancellationToken cancelled)
-    {
-        cancelled.ThrowIfCancellationRequested();
-
-        if (extension == ".pdf")
+        // Validate and parse the same Office bytes even if the source path can change.
+        using var snapshot = office
+            ? new MemoryStream(TakeSnapshot(source, (int)size, cancelled), writable: false)
+            : null;
+        IEnumerable<TextPart> parts;
+        if (snapshot is not null)
         {
-            CheckInputLength(source, MaxBinaryBytes);
-            foreach (TextPart part in LimitOutput(ReadPdf(source, cancelled), cancelled))
-                yield return part;
-            yield break;
-        }
-
-        bool isOffice = extension is ".docx" or ".xlsx";
-        byte[] bytes = TakeSnapshot(source, isOffice ? MaxBinaryBytes : MaxTextBytes, cancelled);
-        if (isOffice)
-        {
-            // Validate and parse the same bytes even if the source path can change.
-            using var snapshot = new MemoryStream(bytes, writable: false);
             ValidateOfficeZip(snapshot, cancelled);
-            IEnumerable<TextPart> office = extension == ".docx"
-                ? ReadWord(snapshot, cancelled)
-                : ReadWorkbook(snapshot, cancelled);
-            foreach (TextPart part in LimitOutput(office, cancelled))
-                yield return part;
-            yield break;
+            parts = extension == ".docx" ? ReadWord(snapshot, cancelled) : ReadWorkbook(snapshot, cancelled);
+        }
+        else if (extension == ".pdf")
+        {
+            parts = ReadPdf(source, cancelled);
+        }
+        else
+        {
+            string text = DecodeText(TakeSnapshot(source, (int)size, cancelled));
+            parts = extension == ".csv" ? ReadCsv(text, cancelled) : text.Length == 0 ? [] : [new("text", text)];
         }
 
-        string text = DecodeText(bytes);
-        IEnumerable<TextPart> parts = extension == ".csv"
-            ? ReadCsv(text, cancelled)
-            : text.Length == 0 ? [] : [new TextPart("text", text)];
         foreach (TextPart part in LimitOutput(parts, cancelled))
             yield return part;
     }
 
-    private static int CheckInputLength(Stream source, int limit)
+    private static byte[] TakeSnapshot(Stream source, int size, CancellationToken cancelled)
     {
-        long size = source.Length - source.Position;
-        if (size < 0 || size > limit)
-            throw new DocumentProblem("input_too_large");
-        return (int)size;
-    }
-
-    private static byte[] TakeSnapshot(Stream source, int limit, CancellationToken cancelled)
-    {
-        var bytes = new byte[CheckInputLength(source, limit)];
+        var bytes = new byte[size];
         for (int offset = 0; offset < bytes.Length;)
         {
             cancelled.ThrowIfCancellationRequested();
@@ -129,21 +119,22 @@ internal static class DocumentReader
             do
             {
                 cancelled.ThrowIfCancellationRequested();
-                int count = Math.Min(Math.Min(MaxPartChars, remaining), part.Text.Length - offset);
-                count = FitUtf16(part.Text, offset, count);
+                int count = FitUtf16(part.Text, offset, Math.Min(Math.Min(MaxPartChars, remaining), part.Text.Length - offset));
                 if (count == 0 && offset < part.Text.Length)
-                    yield break;
-
-                string location = part.Text.Length > count
-                    ? $"{part.Location}/part:{++piece}"
-                    : part.Location;
-                yield return new TextPart(location, part.Text.Substring(offset, count));
+                    break;
+                yield return count == part.Text.Length ? part
+                    : new TextPart($"{part.Location}/part:{++piece}", part.Text.Substring(offset, count));
 
                 offset += count;
                 remaining -= count;
-                if (++partCount == MaxParts || remaining == 0)
-                    yield break;
-            } while (offset < part.Text.Length);
+                partCount++;
+            } while (offset < part.Text.Length && remaining > 0 && partCount < MaxParts);
+
+            if (remaining > 0 && partCount < MaxParts && offset == part.Text.Length)
+                continue;
+            cancelled.ThrowIfCancellationRequested();
+            yield return new TextPart("", "", Truncated: true);
+            yield break;
         }
 
         cancelled.ThrowIfCancellationRequested();
@@ -152,16 +143,12 @@ internal static class DocumentReader
     private static int FitUtf16(string text, int offset, int count)
     {
         int end = offset + count;
-        return count > 0 && end < text.Length && char.IsHighSurrogate(text[end - 1]) &&
-            char.IsLowSurrogate(text[end]) ? count - 1 : count;
+        return count > 0 && end < text.Length && char.IsSurrogatePair(text[end - 1], text[end]) ? count - 1 : count;
     }
 
-    private static void AppendBounded(StringBuilder buffer, string text)
-    {
-        // Keep one extra UTF-16 code unit so the output limiter can see a split pair.
-        int count = Math.Min(MaxTotalChars + 1 - buffer.Length, text.Length);
-        buffer.Append(text, 0, count);
-    }
+    // Keep one extra UTF-16 code unit so the output limiter can see a split pair.
+    private static void AppendBounded(StringBuilder buffer, ReadOnlySpan<char> text) =>
+        buffer.Append(text[..Math.Min(MaxTotalChars + 1 - buffer.Length, text.Length)]);
 
     private static void AppendBounded(StringBuilder buffer, char value)
     {
@@ -218,23 +205,22 @@ internal static class DocumentReader
             foreach (ZipArchiveEntry entry in zip.Entries)
             {
                 using Stream expanded = entry.Open();
-                long actual = 0;
-                uint crc = uint.MaxValue;
+                long remaining = entry.Length;
+                var crc = new CRC32();
                 while (true)
                 {
                     cancelled.ThrowIfCancellationRequested();
-                    int requested = (int)Math.Min(buffer.Length, entry.Length - actual + 1);
+                    int requested = (int)Math.Min(buffer.Length, remaining + 1);
                     int count = expanded.Read(buffer, 0, requested);
                     if (count == 0)
                         break;
-                    actual += count;
-                    if (actual > entry.Length)
+                    remaining -= count;
+                    if (remaining < 0)
                         throw new DocumentProblem("invalid_office_zip");
-                    for (int index = 0; index < count; index++)
-                        crc = ZipCrcTable[(byte)(crc ^ buffer[index])] ^ (crc >> 8);
+                    crc.SlurpBlock(buffer, 0, count);
                 }
                 // ZipArchive can cap the stream at the declared length, so also check its CRC.
-                if (actual != entry.Length || ~crc != entry.Crc32)
+                if (remaining != 0 || (uint)crc.Crc32Result != entry.Crc32)
                     throw new DocumentProblem("invalid_office_zip");
             }
         }
@@ -246,37 +232,25 @@ internal static class DocumentReader
         snapshot.Position = 0;
     }
 
-    private static uint[] BuildZipCrcTable()
-    {
-        const uint polynomial = 0xEDB88320;
-        var table = new uint[256];
-        for (uint index = 0; index < table.Length; index++)
-        {
-            uint crc = index;
-            for (int bit = 0; bit < 8; bit++)
-                crc = (crc >> 1) ^ ((crc & 1) == 0 ? 0 : polynomial);
-            table[index] = crc;
-        }
-        return table;
-    }
-
     private static XmlReader OpenPartXml(OpenXmlPart part) =>
-        XmlReader.Create(part.GetStream(FileMode.Open, FileAccess.Read), new XmlReaderSettings
-        {
-            CloseInput = true,
-            DtdProcessing = DtdProcessing.Prohibit,
-            XmlResolver = null,
-            MaxCharactersInDocument = MaxOfficeEntryBytes,
-            IgnoreComments = true,
-            IgnoreProcessingInstructions = true
-        });
+        XmlReader.Create(part.GetStream(FileMode.Open, FileAccess.Read), OfficeXml);
+
+    private static void CheckRoot(XmlReader xml, string name, string standard, string strict)
+    {
+        if (xml.MoveToContent() != XmlNodeType.Element || xml.LocalName != name ||
+            (xml.NamespaceURI != standard && xml.NamespaceURI != strict))
+            throw new DocumentProblem("invalid_office_document");
+    }
 
     private static string ReadLeaf(XmlReader xml)
     {
-        // Disposing the subtree leaves its parent on this element's end tag.
-        using XmlReader leaf = xml.ReadSubtree();
-        leaf.Read();
-        return leaf.ReadElementContentAsString();
+        if (xml.IsEmptyElement)
+            return "";
+        xml.Read();
+        string value = xml.NodeType == XmlNodeType.Element ? "" : xml.ReadContentAsString();
+        if (xml.NodeType != XmlNodeType.EndElement)
+            throw new XmlException("Expected text content in an Office value.");
+        return value;
     }
 
     private sealed class WordTable(int number)
@@ -290,87 +264,76 @@ internal static class DocumentReader
     {
         using var document = WordprocessingDocument.Open(snapshot, isEditable: false);
         var mainPart = document.MainDocumentPart ?? throw new DocumentProblem("invalid_office_document");
-        using XmlReader documentXml = OpenPartXml(mainPart);
-        while (documentXml.Read())
-        {
+        using XmlReader xml = OpenPartXml(mainPart);
+        CheckRoot(xml, "document", WordNamespace, StrictWordNamespace);
+        while (xml.Read() && xml is not { NodeType: XmlNodeType.Element, Depth: 1, LocalName: "body",
+            NamespaceURI: WordNamespace or StrictWordNamespace })
             cancelled.ThrowIfCancellationRequested();
-            if (documentXml is { NodeType: XmlNodeType.Element, Depth: 1, LocalName: "body",
-                NamespaceURI: WordNamespace or StrictWordNamespace })
-                break;
-        }
 
-        if (documentXml.EOF)
+        if (xml.EOF)
             throw new DocumentProblem("invalid_office_document");
+        if (xml.IsEmptyElement)
+            yield break;
 
-        using XmlReader xml = documentXml.ReadSubtree();
         var tables = new Stack<WordTable>();
         var paragraphs = new Stack<string>();
         var text = new StringBuilder();
         int tableNumber = 0;
         int paragraphNumber = 0;
-        while (xml.Read())
+        while (xml.Read() && xml.Depth > 1)
         {
             cancelled.ThrowIfCancellationRequested();
             if (xml.NamespaceURI is not (WordNamespace or StrictWordNamespace))
                 continue;
 
-            if (xml.NodeType == XmlNodeType.EndElement)
+            switch (xml)
             {
-                if (xml.LocalName == "p")
-                {
+                case { NodeType: XmlNodeType.EndElement, LocalName: "p" }:
                     string location = paragraphs.Pop();
                     if (text.Length > 0)
                     {
                         yield return new TextPart(location, text.ToString());
                         text.Clear();
                     }
-                }
-                else if (xml.LocalName == "tbl")
-                {
+                    break;
+                case { NodeType: XmlNodeType.EndElement, LocalName: "tbl" }:
                     tables.Pop();
-                }
-                continue;
-            }
-
-            if (xml.NodeType != XmlNodeType.Element)
-                continue;
-            switch (xml.LocalName)
-            {
-                case "tbl":
+                    break;
+                case { NodeType: XmlNodeType.Element, LocalName: "tbl" }:
                     tableNumber++;
                     if (!xml.IsEmptyElement)
                         tables.Push(new WordTable(tableNumber));
                     break;
-                case "tr" when tables.TryPeek(out WordTable? table):
+                case { NodeType: XmlNodeType.Element, LocalName: "tr" } when tables.TryPeek(out WordTable? table):
                     table.Row++;
                     table.Cell = 0;
                     break;
-                case "tc" when tables.TryPeek(out WordTable? table):
+                case { NodeType: XmlNodeType.Element, LocalName: "tc" } when tables.TryPeek(out WordTable? table):
                     table.Cell++;
                     break;
-                case "p":
+                case { NodeType: XmlNodeType.Element, LocalName: "p" }:
                     paragraphNumber++;
                     if (xml.IsEmptyElement)
                         break;
 
-                    if (text.Length > 0 && paragraphs.TryPeek(out string? previous))
+                    if (text.Length > 0)
                     {
-                        yield return new TextPart(previous, text.ToString());
+                        yield return new TextPart(paragraphs.Peek(), text.ToString());
                         text.Clear();
                     }
 
-                    string location = $"paragraph:{paragraphNumber}";
+                    string nextLocation = $"paragraph:{paragraphNumber}";
                     if (tables.TryPeek(out WordTable? current))
-                        location = $"table:{current.Number}/row:{current.Row}/cell:{current.Cell}/{location}";
-                    paragraphs.Push(location);
+                        nextLocation = $"table:{current.Number}/row:{current.Row}/cell:{current.Cell}/{nextLocation}";
+                    paragraphs.Push(nextLocation);
                     break;
-                case "t" when paragraphs.Count > 0:
+                case { NodeType: XmlNodeType.Element, LocalName: "t" } when paragraphs.Count > 0:
                     AppendBounded(text, ReadLeaf(xml));
                     break;
-                case "tab" when paragraphs.Count > 0:
+                case { NodeType: XmlNodeType.Element, LocalName: "tab" } when paragraphs.Count > 0:
                     AppendBounded(text, '\t');
                     break;
-                case "br" or "cr" when paragraphs.Count > 0:
+                case { NodeType: XmlNodeType.Element, LocalName: "br" or "cr" } when paragraphs.Count > 0:
                     AppendBounded(text, '\n');
                     break;
             }
@@ -385,8 +348,9 @@ internal static class DocumentReader
     {
         using var document = SpreadsheetDocument.Open(snapshot, isEditable: false);
         var workbook = document.WorkbookPart ?? throw new DocumentProblem("invalid_office_document");
-        List<string> shared = ReadSharedStrings(workbook.SharedStringTablePart, cancelled);
         using XmlReader xml = OpenPartXml(workbook);
+        CheckRoot(xml, "workbook", SheetNamespace, StrictSheetNamespace);
+        List<string> shared = ReadSharedStrings(workbook.SharedStringTablePart, cancelled);
         while (xml.Read())
         {
             cancelled.ThrowIfCancellationRequested();
@@ -412,6 +376,7 @@ internal static class DocumentReader
             return strings;
 
         using XmlReader xml = OpenPartXml(part);
+        CheckRoot(xml, "sst", SheetNamespace, StrictSheetNamespace);
         while (xml.Read())
         {
             cancelled.ThrowIfCancellationRequested();
@@ -424,28 +389,40 @@ internal static class DocumentReader
         return strings;
     }
 
-    private static string ReadRichString(XmlReader element, CancellationToken cancelled)
+    private static string ReadRichString(XmlReader xml, CancellationToken cancelled)
     {
-        using XmlReader xml = element.ReadSubtree();
-        var text = new StringBuilder();
+        if (xml.IsEmptyElement)
+            return "";
+        int itemDepth = xml.Depth;
+        string first = "";
+        StringBuilder? text = null;
         bool richRun = false;
-        while (xml.Read())
+        while (xml.Read() && xml.Depth > itemDepth)
         {
             cancelled.ThrowIfCancellationRequested();
-            if (xml is { Depth: 1, NodeType: XmlNodeType.Element })
+            int depth = xml.Depth - itemDepth;
+            if (depth == 1 && xml.NodeType == XmlNodeType.Element)
                 richRun = IsSheetElement(xml, "r");
 
             // Only collect base text, including rich runs. Phonetic runs have their own text.
-            if ((xml.Depth == 1 || (xml.Depth == 2 && richRun)) && IsSheetElement(xml, "t"))
-                AppendBounded(text, ReadLeaf(xml));
+            if ((depth == 1 || (depth == 2 && richRun)) && IsSheetElement(xml, "t"))
+            {
+                string run = ReadLeaf(xml);
+                if (first.Length == 0)
+                    first = run.Length > MaxTotalChars ? run[..(MaxTotalChars + 1)] : run;
+                else if (run.Length > 0 && first.Length <= MaxTotalChars)
+                    AppendBounded(text ??= new StringBuilder(first), run);
+            }
         }
-        return text.ToString();
+        return text?.ToString() ?? first;
     }
 
     private static IEnumerable<TextPart> ReadWorksheet(
         WorksheetPart sheet, string name, List<string> shared, CancellationToken cancelled)
     {
         using XmlReader xml = OpenPartXml(sheet);
+        CheckRoot(xml, "worksheet", SheetNamespace, StrictSheetNamespace);
+        var text = new StringBuilder();
         int rowNumber = 0;
         while (xml.Read())
         {
@@ -459,16 +436,16 @@ internal static class DocumentReader
             else
                 rowNumber++;
 
-            using XmlReader row = xml.ReadSubtree();
-            var text = new StringBuilder();
-            while (row.Read())
+            if (xml.IsEmptyElement)
+                continue;
+            while (xml.Read() && xml.Depth > 2)
             {
                 cancelled.ThrowIfCancellationRequested();
-                if (row.Depth != 1 || !IsSheetElement(row, "c"))
+                if (xml.Depth != 3 || !IsSheetElement(xml, "c"))
                     continue;
 
-                string? reference = row.GetAttribute("r");
-                string? value = ReadCell(row, shared, cancelled);
+                string? reference = xml.GetAttribute("r");
+                string? value = ReadCell(xml, shared, cancelled);
                 if (string.IsNullOrEmpty(value))
                     continue;
                 if (text.Length > 0)
@@ -482,36 +459,36 @@ internal static class DocumentReader
             }
 
             if (text.Length > 0)
+            {
                 yield return new TextPart($"sheet:{name}/row:{rowNumber}", text.ToString());
+                text.Clear();
+            }
         }
     }
 
-    private static string? ReadCell(XmlReader cell, List<string> shared, CancellationToken cancelled)
+    private static string? ReadCell(XmlReader xml, List<string> shared, CancellationToken cancelled)
     {
-        string? type = cell.GetAttribute("t");
-        using XmlReader xml = cell.ReadSubtree();
-        while (xml.Read())
+        if (xml.IsEmptyElement)
+            return null;
+        string? type = xml.GetAttribute("t");
+        string? value = null;
+        int childDepth = xml.Depth + 1;
+        while (xml.Read() && xml.Depth >= childDepth)
         {
             cancelled.ThrowIfCancellationRequested();
-            if (xml.Depth != 1)
+            if (value is not null || xml.Depth != childDepth)
                 continue;
             if (type == "inlineStr" && IsSheetElement(xml, "is"))
-                return ReadRichString(xml, cancelled);
-            if (!IsSheetElement(xml, "v"))
-                continue;
-
-            // The stored value is also the cached result of a formula.
-            string value = ReadLeaf(xml);
-            if (type == "s")
-            {
-                if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int index)
-                    && (uint)index < (uint)shared.Count)
-                    return shared[index];
-                throw new DocumentProblem("invalid_office_document");
-            }
-            return type == "b" ? value switch { "0" => "FALSE", "1" => "TRUE", _ => value } : value;
+                value = ReadRichString(xml, cancelled);
+            else if (IsSheetElement(xml, "v"))
+                value = ReadLeaf(xml); // Formula cells expose their cached value here.
         }
-        return null;
+        if (type != "s" || value is null)
+            return type == "b" ? value switch { "0" => "FALSE", "1" => "TRUE", _ => value } : value;
+        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int index)
+            && (uint)index < (uint)shared.Count)
+            return shared[index];
+        throw new DocumentProblem("invalid_office_document");
     }
 
     private static string DecodeText(byte[] bytes)
@@ -530,7 +507,6 @@ internal static class DocumentReader
         {
             if (bom.Encoding is { } encoding)
                 return encoding.GetString(input[bom.Length..]);
-
             try
             {
                 return Utf8.GetString(input);
@@ -548,74 +524,81 @@ internal static class DocumentReader
         }
     }
 
-    private enum CsvState { FieldStart, Unquoted, Quoted, AfterQuote }
-
     private static IEnumerable<TextPart> ReadCsv(string text, CancellationToken cancelled)
     {
         var record = new StringBuilder();
-        CsvState state = CsvState.FieldStart;
-        int startLine = 1;
         int line = 1;
-        int recordStart = 0;
-        for (int index = 0; index < text.Length; index++)
+        for (int position = 0; position < text.Length; line++)
         {
-            if ((index & 1023) == 0)
-                cancelled.ThrowIfCancellationRequested();
+            int startLine = line;
+            string value = ReadCsvRecord(text, record, ref position, ref line, cancelled);
+            string location = startLine == line ? $"line:{line}" : $"lines:{startLine}-{line}";
+            yield return new TextPart(location, value);
+            if (position < text.Length)
+                position = AfterNewline(text, position);
+        }
+    }
 
-            char character = text[index];
-            if (character is '\r' or '\n')
+    private static string ReadCsvRecord(string text, StringBuilder record, ref int position, ref int line,
+        CancellationToken cancelled)
+    {
+        bool inQuotes = false;
+        while (true)
+        {
+            cancelled.ThrowIfCancellationRequested();
+            ReadOnlySpan<char> literal = text.AsSpan(position);
+            int end = literal.IndexOfAny('"', '\r', '\n');
+            if (end >= 0)
+                literal = literal[..end];
+            position += literal.Length;
+            if (inQuotes)
             {
-                if (character == '\r' && index + 1 < text.Length && text[index + 1] == '\n')
-                    index++;
-                if (state == CsvState.Quoted)
-                    AppendBounded(record, '\n');
-                else
+                AppendBounded(record, literal);
+                if (position == text.Length)
+                    throw new DocumentProblem("invalid_csv");
+                if (text[position] != '"')
                 {
-                    yield return new TextPart(CsvLocation(startLine, line), record.ToString());
-                    record.Clear();
-                    state = CsvState.FieldStart;
-                    recordStart = index + 1;
-                    startLine = line + 1;
+                    AppendBounded(record, '\n');
+                    position = AfterNewline(text, position);
+                    line++;
+                    continue;
                 }
-                line++;
+                if (++position == text.Length || text[position] is '\r' or '\n')
+                    break;
+                char next = text[position++];
+                if (next is not ('"' or ','))
+                    throw new DocumentProblem("invalid_csv");
+                inQuotes = next == '"';
+                AppendBounded(record, inQuotes ? '"' : '\t');
                 continue;
             }
 
-            if (state == CsvState.Quoted)
+            bool startsQuotedField = position < text.Length && text[position] == '"';
+            if (!startsQuotedField && record.Length == 0)
             {
-                if (character == '"')
-                    state = CsvState.AfterQuote;
-                else
-                    AppendBounded(record, character);
+                literal = literal[..Math.Min(literal.Length, MaxTotalChars + 1)];
+                return string.Create(literal.Length, literal, static (destination, input) => input.Replace(destination, ',', '\t'));
             }
-            else if (character == ',')
+            if (!literal.IsEmpty)
             {
-                AppendBounded(record, '\t');
-                state = CsvState.FieldStart;
-            }
-            else if (character == '"')
-            {
-                if (state == CsvState.Unquoted)
+                if (startsQuotedField && literal[^1] != ',')
                     throw new DocumentProblem("invalid_csv");
-                if (state == CsvState.AfterQuote)
-                    AppendBounded(record, '"');
-                state = CsvState.Quoted;
+                int start = record.Length;
+                AppendBounded(record, literal);
+                record.Replace(',', '\t', start, record.Length - start);
             }
-            else
-            {
-                if (state == CsvState.AfterQuote)
-                    throw new DocumentProblem("invalid_csv");
-                AppendBounded(record, character);
-                state = CsvState.Unquoted;
-            }
+            if (!startsQuotedField)
+                break;
+            position++;
+            inQuotes = true;
         }
 
-        if (state == CsvState.Quoted)
-            throw new DocumentProblem("invalid_csv");
-        if (recordStart < text.Length)
-            yield return new TextPart(CsvLocation(startLine, line), record.ToString());
+        string value = record.ToString();
+        record.Clear();
+        return value;
     }
 
-    private static string CsvLocation(int startLine, int endLine) =>
-        startLine == endLine ? $"line:{startLine}" : $"lines:{startLine}-{endLine}";
+    private static int AfterNewline(string text, int position) =>
+        text[position] == '\r' && position + 1 < text.Length && text[position + 1] == '\n'
+            ? position + 2 : position + 1;
 }

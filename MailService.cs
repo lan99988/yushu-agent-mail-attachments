@@ -11,7 +11,8 @@ namespace AgentMailAttachments;
 
 internal sealed partial class MailService : IAsyncDisposable
 {
-    private sealed record ReadSession(string Id, string Directory, object Source, List<FileFinding> Files, DateTimeOffset Expires);
+    private sealed record ReadSession(string Directory, SnippetFile.Reader Reader, object Source, Dictionary<string, FileFinding> Files, DateTimeOffset Expires);
+
     private readonly string instance;
     private readonly ConcurrentDictionary<string, ReadSession> sessions = new(StringComparer.Ordinal);
     private readonly UnlockStore unlock = new();
@@ -26,6 +27,7 @@ internal sealed partial class MailService : IAsyncDisposable
             root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData,
                 Environment.SpecialFolderOption.DoNotVerify), "agent-mail-attachments");
         if (!Path.IsPathFullyQualified(root)) throw new IOException("Data directory must be absolute.");
+        root = Path.GetFullPath(root);
         Guard.SecureDirectory(root);
         var state = Path.Combine(root, "sessions");
         Guard.SecureDirectory(state);
@@ -43,13 +45,13 @@ internal sealed partial class MailService : IAsyncDisposable
             subject?.Any(char.IsControl) == true || cursor?.Any(char.IsControl) == true)
             throw new ToolProblem("invalid_input", "主题或分页参数格式无效。");
         if (!string.IsNullOrWhiteSpace(sender) &&
-            (!MailAddress.TryCreate(sender, out var parsed) || !string.Equals(parsed.Address, sender, StringComparison.Ordinal)))
+            (sender.Length > 320 || !MailAddress.TryCreate(sender, out var parsed) || parsed.Address != sender))
             throw new ToolProblem("invalid_input", "请使用完整的发件人邮箱地址。");
         if (folder is not null && folder is not ("inbox" or "sent" or "spam" or "trash"))
             throw new ToolProblem("invalid_input", "邮箱目录只支持 inbox、sent、spam 或 trash。");
         var since = Date(after);
         var until = Date(before);
-        if (since is not null && until is not null && since >= until)
+        if (since >= until)
             throw new ToolProblem("invalid_input", "起始日期必须早于结束日期。");
         var query = !string.IsNullOrWhiteSpace(subject) || !string.IsNullOrWhiteSpace(sender);
         List<string> args = ["message", query ? "+search" : "+list",
@@ -62,23 +64,23 @@ internal sealed partial class MailService : IAsyncDisposable
         Add("--cursor", cursor);
         if (hasAttachments) args.Add("--has-attachments");
         var result = await Cli.Call(args, ct);
+        var pagination = result.Get("pagination");
         return new { ok = true, messages = result.Get("data").Items().Where(m =>
-                Guard.MessageId().IsMatch(m.Str("message_id") ?? "")).Select(Source).ToArray(),
-            next_cursor = result.Get("pagination").Str("next_cursor"),
-            has_more = result.Get("pagination").IsTrue("has_more") };
+                Guard.MessageId().IsMatch(m.Str("message_id") ?? "")).Select(m => Source(m)).ToArray(),
+            next_cursor = pagination.Str("next_cursor"), has_more = pagination.IsTrue("has_more") };
 
         void Add(string flag, string? value)
         {
-            if (!string.IsNullOrWhiteSpace(value)) { args.Add(flag); args.Add(value); }
+            if (!string.IsNullOrWhiteSpace(value)) args.AddRange([flag, value]);
         }
     }
 
     public async Task<object> Inspect(string messageId, string[]? attachmentIds, string? unlockId, CancellationToken ct)
     {
-        if (!Guard.MessageId().IsMatch(messageId))
+        if (messageId is null || !Guard.MessageId().IsMatch(messageId))
             throw new ToolProblem("invalid_message_id", "请使用 find_mail 返回的邮件 ID。");
-        attachmentIds ??= [];
-        if (attachmentIds.Length > 50 || attachmentIds.Any(id => id is null || !Guard.AttachmentId().IsMatch(id)))
+        if (attachmentIds is not null &&
+            (attachmentIds.Length > 50 || attachmentIds.Any(id => id is null || !Guard.AttachmentId().IsMatch(id))))
             throw new ToolProblem("invalid_attachment_id", "附件 ID 格式或数量无效。");
         if (!await inspectGate.WaitAsync(TimeSpan.FromSeconds(3), ct))
             throw new ToolProblem("inspection_busy", "另一个附件任务正在运行，请稍后重试。");
@@ -87,53 +89,64 @@ internal sealed partial class MailService : IAsyncDisposable
         {
             Expire();
             if (sessions.Count >= 8) throw new ToolProblem("session_limit", "当前有 8 个读取会话，请等待旧会话到期后再试。");
-            var manual = string.IsNullOrEmpty(unlockId) ? null : unlock.Take(unlockId, messageId);
+            var attempt = string.IsNullOrEmpty(unlockId) ? null : unlock.Pending(unlockId, messageId);
             var message = await Cli.Call(["message", "+read", "--id", messageId], ct);
-            var entireList = message.Get("attachments").Items().ToArray();
-            var ids = manual is not null ? [manual.AttachmentId] : attachmentIds;
-            var selected = entireList.Where(a => ids.Length == 0 || ids.Contains(a.Str("attachment_id"), StringComparer.Ordinal)).ToArray();
-            if (ids.Any(id => !selected.Any(a => a.Str("attachment_id") == id)))
-                throw new ToolProblem("attachment_not_found", "指定的附件不在这封邮件中。");
-            if (entireList.Length > 50 || selected.Length > 50)
+            var attachments = message.Get("attachments").Items().Take(51)
+                .Select(a => (Id: a.Str("attachment_id") ?? "", Name: a.Str("filename") ?? "", Metadata: a)).ToArray();
+            if (attachments.Length > 50)
                 throw new ToolProblem("attachment_limit", "这封邮件的附件数量超过处理上限。");
-
+            var available = attachments.Where(a => Guard.AttachmentId().IsMatch(a.Id)).Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
+            if (attachments.Count(a => Guard.AttachmentId().IsMatch(a.Id)) != available.Count)
+                throw new ToolProblem("attachment_metadata", "邮箱返回了重复的附件 ID，无法安全区分这些附件。");
+            var ids = (attempt is null ? attachmentIds ?? [] : [attempt.AttachmentId]).ToHashSet(StringComparer.Ordinal);
+            if (!ids.IsSubsetOf(available))
+                throw new ToolProblem("attachment_not_found", "指定的附件不在这封邮件中。");
+            var selected = attachments.Where(a => ids.Count == 0 || ids.Contains(a.Id));
+            var labels = Labels(message.Str("body"), message.Str("body_format"));
+            var uniqueNames = attachments.CountBy(a => a.Name, StringComparer.OrdinalIgnoreCase)
+                .Where(a => a.Value == 1).Select(a => a.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var onlyArchive = attachments.Count(a => AttachmentWorker.IsArchive(a.Name)) == 1;
+            ArchivePassword[] passwords = attempt?.Passwords ?? [];
+            var redact = AttachmentWorker.Redactor(passwords.Select(p => p.Value)
+                .Concat(attachments.Select(a => Candidate(a.Name))));
+            var source = Source(message, redact);
             var sessionId = Guid.NewGuid().ToString("N");
             directory = Path.Combine(instance, sessionId);
             Guard.SecureDirectory(directory);
-            var files = new List<MailFile>();
-            var early = new List<FileFinding>();
-            var oversized = new List<object>();
-            var passwordLabels = Labels(message.Str("body"), message.Str("body_format"));
-            var archiveCount = entireList.Count(a => AttachmentWorker.IsArchive(a.Str("filename") ?? ""));
+            var downloads = Path.Combine(directory, "downloads");
+            Guard.SecureDirectory(downloads);
+            List<MailFile> files = [];
+            List<FileFinding> report = [];
+            List<object> oversized = [];
+            string? notice = null;
+            const long maxDownload = 200L * 1024 * 1024;
             long bytes = 0;
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
             deadline.CancelAfter(TimeSpan.FromSeconds(65));
-            var notice = (string?)null;
-            foreach (var attachment in selected)
+            foreach (var (id, name, metadata) in selected)
             {
-                var id = attachment.Str("attachment_id") ?? "";
-                var name = attachment.Str("filename") ?? "";
-                var safeName = ScrubLabels(Guard.Caption(name));
-                if (!Guard.AttachmentId().IsMatch(id))
+                ct.ThrowIfCancellationRequested();
+                var caption = ScrubLabels(Guard.Caption(redact(name)));
+                if (!available.Contains(id))
                 {
-                    if (SafeDownloadUrl(attachment.Str("download_url")) is not null)
-                        oversized.Add(new { path = safeName, status = "download_link_only", detail = "请在原邮件中打开超大附件。" });
-                    else early.Add(new("", safeName, "attachment_unavailable"));
+                    var url = metadata.Str("download_url");
+                    if (url is { Length: <= 4096 } && Uri.TryCreate(url, UriKind.Absolute, out var https) &&
+                        https.Scheme == Uri.UriSchemeHttps && https.UserInfo.Length == 0)
+                        oversized.Add(new { path = caption, status = "download_link_only", detail = "请在原邮件中打开超大附件。" });
+                    else report.Add(new("", caption, "attachment_unavailable"));
                     continue;
                 }
-                if (!Guard.SafeName(name)) { early.Add(new(id, safeName, "unsafe_name")); continue; }
+                if (!Guard.SafeName(name)) { report.Add(new(id, caption, "unsafe_name")); continue; }
                 if (!AttachmentWorker.IsArchive(name) && !DocumentReader.Supports(name))
                 {
-                    early.Add(new(id, safeName, SplitArchive().IsMatch(name) ? "split_archive" : "unsupported_file"));
+                    report.Add(new(id, caption, AttachmentWorker.UnsupportedStatus(name)));
                     continue;
                 }
-                const long maxDownload = 200L * 1024 * 1024;
-                if (attachment.Number("size") is { } declared && (declared < 0 || declared > maxDownload - bytes))
-                {
-                    early.Add(new(id, safeName, "download_limit"));
-                    continue;
-                }
-                var target = Path.Combine(directory, "download-" + Guid.NewGuid().ToString("N"));
+                if (metadata.Number("size") is { } declared && (declared < 0 || declared > maxDownload - bytes))
+                { report.Add(new(id, caption, "download_limit")); continue; }
+                if (deadline.IsCancellationRequested) { report.Add(new(id, caption, "not_processed")); continue; }
+
+                var target = Path.Combine(downloads, id);
                 Guard.SecureDirectory(target);
                 try
                 {
@@ -142,41 +155,36 @@ internal sealed partial class MailService : IAsyncDisposable
                     var local = DownloadPath(result.Str("saved_to"), target);
                     var length = new FileInfo(local).Length;
                     if (length > maxDownload - bytes)
-                    {
-                        Guard.DeleteTree(target);
-                        early.Add(new(id, safeName, "download_limit"));
-                        continue;
-                    }
+                        throw new ToolProblem("download_limit", "附件超过剩余下载配额。");
                     bytes += length;
-                    var named = entireList.Count(a => string.Equals(a.Str("filename"), name, StringComparison.OrdinalIgnoreCase)) == 1
-                        ? passwordLabels.GetValueOrDefault(name) : null;
-                    var candidate = named ?? (archiveCount == 1 ? passwordLabels.GetValueOrDefault("") : null);
-                    files.Add(new(id, name, local, AttachmentWorker.IsArchive(name) && candidate is { Length: 1 } ? candidate[0] : null));
+                    files.Add(new(id, name, local, Candidate(name)));
                 }
-                catch (ToolProblem e)
+                catch (ToolProblem error)
                 {
                     Guard.DeleteTree(target);
-                    early.Add(new(id, safeName, e.Code, Detail: e.Message));
+                    report.Add(new(id, caption, error.Code, Detail: error.Message));
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
                     Guard.DeleteTree(target);
-                    early.Add(new(id, safeName, "download_timeout"));
+                    report.Add(new(id, caption, "download_timeout"));
                     notice = "达到下载时间上限，后面的附件暂未处理。";
-                    break;
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    Guard.DeleteTree(target);
+                    report.Add(new(id, caption, "download_path"));
                 }
             }
             if (files.Count > 0)
             {
-                try { await RunWorker(new WorkOrder(directory, files, manual), ct); }
-                catch (ToolProblem e) { notice = e.Message; }
-                finally
-                {
-                    foreach (var item in files) Guard.DeleteTree(Path.GetDirectoryName(item.LocalPath)!);
-                    foreach (var path in Directory.EnumerateDirectories(directory, "unpack-*")) Guard.DeleteTree(path);
-                }
+                ct.ThrowIfCancellationRequested();
+                if (attempt is not null) unlock.Consume(unlockId!);
+                try { await RunWorker(new WorkOrder(directory, files, passwords), ct); }
+                catch (ToolProblem error) { notice = error.Message; }
             }
-            var report = new List<FileFinding>(early);
+            Guard.DeleteTree(downloads);
+            foreach (var path in Directory.EnumerateDirectories(directory, "unpack-*")) Guard.DeleteTree(path);
             var journal = Path.Combine(directory, "index.jsonl");
             if (File.Exists(journal))
             {
@@ -190,31 +198,38 @@ internal sealed partial class MailService : IAsyncDisposable
                 }
                 File.Delete(journal);
             }
-            foreach (var item in files.Where(f => !report.Any(r => r.AttachmentId == f.AttachmentId)))
-                report.Add(new(item.AttachmentId, Guard.Caption(item.Name), "not_processed"));
-            var source = Source(message);
-            var expires = DateTimeOffset.UtcNow.AddMinutes(15);
-            var output = new List<object>();
+            var completed = report.Select(f => f.AttachmentId).ToHashSet(StringComparer.Ordinal);
+            foreach (var item in files.Where(f => !completed.Contains(f.AttachmentId)))
+                report.Add(new(item.AttachmentId, ScrubLabels(Guard.Caption(redact(item.Name))), "not_processed"));
+            var readable = report.Where(entry => entry.FileId is not null).ToDictionary(entry => entry.FileId!, StringComparer.Ordinal);
+            List<object> output = [];
             foreach (var entry in report)
             {
-                var status = entry.Status;
-                string? link = null;
-                string? ticket = null;
-                if (status is "password_required" or "password_invalid")
+                string? link = null, ticket = null;
+                if (entry.UnlockKeys is { Length: > 0 } trail)
                 {
-                    try { (ticket, link) = await unlock.Create(messageId, entry.AttachmentId, entry.Path, ct); }
+                    try { (ticket, link) = await unlock.Create(messageId, entry.AttachmentId, trail, passwords, ct); }
                     catch (ToolProblem) { }
                 }
-                output.Add(new { attachment_id = entry.AttachmentId, path = entry.Path, status, file_id = entry.FileId,
+                output.Add(new { attachment_id = entry.AttachmentId, path = entry.Path, status = entry.Status, file_id = entry.FileId,
                     detail = entry.Detail, truncated = entry.Truncated, unlock_id = ticket, unlock_url = link });
             }
-            if (report.Any(entry => entry.FileId is not null))
+            var expires = DateTimeOffset.UtcNow.AddMinutes(15);
+            if (readable.Count > 0)
             {
-                sessions[sessionId] = new(sessionId, directory, source, report, expires);
+                sessions[sessionId] = new(directory, new SnippetFile.Reader(Path.Combine(directory, "parts")), source, readable, expires);
                 directory = null;
             }
             return new { ok = true, source, session_id = directory is null ? sessionId : null, expires_at = directory is null ?
                  expires.ToString("o", CultureInfo.InvariantCulture) : null, files = output, large_attachments = oversized, notice };
+
+            string? Candidate(string name)
+            {
+                if (!AttachmentWorker.IsArchive(name)) return null;
+                var named = uniqueNames.Contains(name) ? labels.GetValueOrDefault(name) : null;
+                var candidates = named ?? (onlyArchive ? labels.GetValueOrDefault("") : null);
+                return candidates is { Length: 1 } ? candidates[0] : null;
+            }
         }
         finally
         {
@@ -227,37 +242,22 @@ internal sealed partial class MailService : IAsyncDisposable
     {
         if (cursor is < 0 or > 100_000)
             throw new ToolProblem("invalid_cursor", "请使用读取工具返回的分页位置。");
-        if (!sessions.TryGetValue(sessionId, out var session) || session.Expires <= DateTimeOffset.UtcNow)
+        if (sessionId is null || !sessions.TryGetValue(sessionId, out var session) || session.Expires <= DateTimeOffset.UtcNow)
             throw new ToolProblem("session_expired", "读取会话已失效，请重新检查附件。");
-        var finding = session.Files.FirstOrDefault(f => f.FileId == fileId);
-        if (finding is null || !Guid.TryParseExact(fileId, "N", out _))
+        if (fileId is null || !session.Files.TryGetValue(fileId, out var finding))
             throw new ToolProblem("file_not_found", "文件 ID 不属于这个会话。");
-        var path = Path.Combine(session.Directory, "parts", fileId + ".jsonl");
-        var page = new List<Snippet>();
-        var size = 0;
-        var hasMore = false;
         try
         {
-            foreach (var line in File.ReadLines(path).Skip(cursor))
-            {
-                if (JsonSerializer.Deserialize<Snippet>(line, Wire.Json) is not { } part) continue;
-                if (page.Count > 0 && (size + part.Text.Length > AttachmentWorker.TextPageSize || page.Count >= 40))
-                {
-                    hasMore = true;
-                    break;
-                }
-                page.Add(part);
-                size += part.Text.Length;
-            }
+            var (excerpts, next) = session.Reader.Read(fileId, cursor);
+            return new { ok = true, source = session.Source, attachment_id = finding.AttachmentId, path = finding.Path,
+                excerpts, next_cursor = next, truncated = finding.Truncated };
         }
-        catch (IOException) { throw new ToolProblem("session_expired", "临时文件已清理，请重新检查附件。"); }
-        return new { ok = true, source = session.Source, attachment_id = finding.AttachmentId, path = finding.Path,
-            excerpts = page, next_cursor = hasMore ? (int?)(cursor + page.Count) : null, truncated = finding.Truncated };
+        catch (Exception error) when (error is IOException or InvalidDataException or FormatException or UnauthorizedAccessException)
+        { throw new ToolProblem("session_expired", "临时文件已失效，请重新检查附件。"); }
     }
 
     public async Task<object> Doctor(bool online, CancellationToken token)
     {
-        Cli.Resolve();
         var info = await Cli.Call(["auth", "status"], token);
         if (!info.IsTrue("logged_in"))
             throw new ToolProblem("auth_required", "未找到此配置的授权。请设置相同 AGENTLY_WORKSPACE 后运行 agently-cli auth login。");
@@ -266,10 +266,10 @@ internal sealed partial class MailService : IAsyncDisposable
             token_status = Guard.Caption(info.Str("token_status")), verified_connection = online };
     }
 
-    private static object Source(JsonElement message) => new
+    private static object Source(JsonElement message, Func<string, string>? redact = null) => new
     {
         message_id = Guard.Caption(message.Str("message_id")),
-        subject = ScrubLabels(Guard.Caption(message.Str("subject"))),
+        subject = ScrubLabels(Guard.Caption(redact?.Invoke(message.Str("subject") ?? "") ?? message.Str("subject"))),
         sender = Guard.Caption(message.Get("from").Str("email")),
         sent_at = Guard.Caption(message.Str("created_at"))
     };
@@ -277,29 +277,26 @@ internal sealed partial class MailService : IAsyncDisposable
     private static DateTimeOffset? Date(string? value)
     {
         if (string.IsNullOrWhiteSpace(value)) return null;
-        if (!DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out var date))
+        if (value.Length > 80 || !DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out var date))
             throw new ToolProblem("invalid_date", "请使用 ISO 8601 日期或时间。");
         return date;
     }
 
-    private static Uri? SafeDownloadUrl(string? value)
-    {
-        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
-            uri.UserInfo.Length > 0 || value is null || value.Length > 4096) return null;
-        return uri;
-    }
-
     private static string DownloadPath(string? saved, string target)
     {
-        if (string.IsNullOrWhiteSpace(saved) || saved.IndexOf('\0') >= 0)
+        if (string.IsNullOrWhiteSpace(saved))
             throw new ToolProblem("download_response", "下载没有返回可用的附件文件。");
-        var absolute = Path.GetFullPath(saved, target);
-        if (!string.Equals(Path.GetDirectoryName(absolute), target,
-                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ||
-            !Guard.SafeName(Path.GetFileName(absolute)) || !File.Exists(absolute) ||
-            (File.GetAttributes(absolute) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
-            throw new ToolProblem("download_path", "下载结果未通过本机文件路径检查。");
-        return absolute;
+        try
+        {
+            var absolute = Path.GetFullPath(saved, target);
+            if (string.Equals(Path.GetDirectoryName(absolute), target,
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) &&
+                Guard.SafeName(Path.GetFileName(absolute)) &&
+                (File.GetAttributes(absolute) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) == 0)
+                return absolute;
+        }
+        catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException) { }
+        throw new ToolProblem("download_path", "下载结果未通过本机文件路径检查。");
     }
 
     [GeneratedRegex(@"<\s*(?:br\s*/?|/p|/div|/li)\s*>", RegexOptions.IgnoreCase, 500)]
@@ -312,8 +309,6 @@ internal sealed partial class MailService : IAsyncDisposable
     private static partial Regex PasswordLabel();
     [GeneratedRegex(@"(?i)(解压密码|压缩包密码|提取密码|archive password|password)\s*[:：=].*$", RegexOptions.CultureInvariant, 100)]
     private static partial Regex InlineLabel();
-    [GeneratedRegex(@"(?i)\.(r\d\d|z\d\d|\d{3})$", RegexOptions.CultureInvariant, 100)]
-    private static partial Regex SplitArchive();
     private static string ScrubLabels(string value) => InlineLabel().Replace(value, "$1：[已隐藏]");
 
     private static Dictionary<string, string[]> Labels(string? raw, string? format)
@@ -321,7 +316,7 @@ internal sealed partial class MailService : IAsyncDisposable
         if (raw is null || raw.Length > 512_000) return new(StringComparer.OrdinalIgnoreCase);
         try
         {
-            var text = format == "HTML"
+            var text = string.Equals(format, "HTML", StringComparison.OrdinalIgnoreCase)
                 ? WebUtility.HtmlDecode(HtmlTag().Replace(HtmlLine().Replace(HtmlHidden().Replace(raw, ""), "\n"), ""))
                 : raw;
             return PasswordLabel().Matches(text).Cast<Match>()
@@ -335,46 +330,37 @@ internal sealed partial class MailService : IAsyncDisposable
     }
 
     private static string Unquote(string value) => value.Length >= 2 && ((value[0], value[^1]) is
-        ('\'', '\'') or ('"', '"') or ('`', '`') or ('“', '”') or ('‘', '’')) ? value[1..^1] : value;
+        ('\'', '\'') or ('"', '"') or ('“', '”') or ('‘', '’') || (value[0] == '`' && value[^1] == '`'))
+        ? value[1..^1] : value;
 
     private static async Task RunWorker(WorkOrder order, CancellationToken cancellationToken)
     {
         var executable = Environment.ProcessPath ?? throw new ToolProblem("worker_launch", "无法定位附件解析程序。");
         var start = MailCli.Child(executable, order.Directory);
-        start.RedirectStandardInput = true;
         start.StandardInputEncoding = new UTF8Encoding(false);
         if (Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
             start.ArgumentList.Add(typeof(MailService).Assembly.Location);
         start.ArgumentList.Add("--attachment-worker");
-        using var worker = Process.Start(start) ?? throw new ToolProblem("worker_launch", "无法启动附件解析程序。");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(50));
-        using var kill = deadline.Token.Register(() => MailCli.Stop(worker));
         try
         {
-            var stdout = MailCli.ReadLimited(worker.StandardOutput, 256, deadline.Token, truncate: true);
-            var stderr = MailCli.ReadLimited(worker.StandardError, 256, deadline.Token, truncate: true);
-            await worker.StandardInput.WriteLineAsync(JsonSerializer.Serialize(order, Wire.Json).AsMemory(), deadline.Token);
-            worker.StandardInput.Close();
-            await Task.WhenAll(worker.WaitForExitAsync(deadline.Token), stdout, stderr);
-            deadline.Token.ThrowIfCancellationRequested();
-            if (worker.ExitCode != 0) throw new ToolProblem("worker_error", "部分附件未处理完成，已保留可读结果。");
+            var exit = await MailCli.RunBounded(start, deadline.Token, JsonSerializer.Serialize(order, Wire.Json));
+            if (exit != 0) throw new ToolProblem("worker_error", "部分附件未处理完成，已保留可读结果。");
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         { throw new ToolProblem("worker_timeout", "附件解析达到时间上限，已保留可读结果。"); }
+        catch (System.ComponentModel.Win32Exception)
+        { throw new ToolProblem("worker_launch", "无法启动附件解析程序。"); }
         catch (IOException) { throw new ToolProblem("worker_error", "附件解析进程已退出，已保留可读结果。"); }
-        finally
-        {
-            MailCli.Stop(worker);
-            await worker.WaitForExitAsync(CancellationToken.None);
-        }
     }
 
     private void Expire()
     {
         unlock.Expire();
+        var now = DateTimeOffset.UtcNow;
         foreach (var item in sessions)
-            if (item.Value.Expires <= DateTimeOffset.UtcNow && sessions.TryRemove(item.Key, out var expired))
+            if (item.Value.Expires <= now && sessions.TryRemove(item.Key, out var expired))
                 Guard.DeleteTree(expired.Directory);
     }
 
